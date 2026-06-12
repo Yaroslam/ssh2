@@ -5,35 +5,25 @@ namespace Yaroslam\SSH2\Session;
 use Yaroslam\SSH2\Session\Connection\ConnectionInterface;
 use Yaroslam\SSH2\Session\Connection\Connector;
 
-/**
- * Класс абстрактной сессии подключения
- */
 abstract class AbstractSession
 {
-    /**
-     * @var Connector коннектор, инкапсулирующий логику подключения к серверу
-     */
     protected Connector $connector;
 
     /**
-     * Конструктор класса
-     *
-     * @param  ConnectionInterface  $connectionType тип подключения
-     * @param  array<string, mixed>  $connectProperties настройки подключения
+     * @param  array<string, mixed>  $connectProperties
+     * @param  Connector|null        $connector          если передан — используется как есть (для DI/тестирования)
      */
-    public function __construct(ConnectionInterface $connectionType, array $connectProperties)
-    {
-        $this->connector = new Connector($connectionType, $connectProperties);
+    public function __construct(
+        ConnectionInterface $connectionType,
+        array $connectProperties,
+        ?Connector $connector = null
+    ) {
+        $this->connector = $connector ?? new Connector($connectionType, $connectProperties);
         $this->connector->connect();
     }
 
     abstract public function apply(): mixed;
 
-    /**
-     * Выполняет exec команду с переданным текстом команды
-     *
-     * @param  string  $cmdCommand текст команды
-     */
     abstract public function exec(string $cmdCommand): AbstractSession;
 
     public function __destruct()

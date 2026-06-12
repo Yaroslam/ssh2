@@ -2,125 +2,92 @@
 
 namespace Yaroslam\SSH2\Session;
 
+use Yaroslam\SSH2\Session\Commands\AbstractBlockCommand;
 use Yaroslam\SSH2\Session\Commands\CommandCase;
+use Yaroslam\SSH2\Session\Commands\CommandClasses;
 use Yaroslam\SSH2\Session\Commands\CommandElse;
 use Yaroslam\SSH2\Session\Commands\CommandExec;
 use Yaroslam\SSH2\Session\Commands\CommandFor;
 use Yaroslam\SSH2\Session\Commands\CommandIf;
 use Yaroslam\SSH2\Session\Commands\CommandSwitch;
 use Yaroslam\SSH2\Session\Commands\CommandThen;
-use Yaroslam\SSH2\Session\Commands\EndCaseCommand;
-use Yaroslam\SSH2\Session\Commands\EndElseCommand;
-use Yaroslam\SSH2\Session\Commands\EndForCommand;
-use Yaroslam\SSH2\Session\Commands\EndIfCommand;
-use Yaroslam\SSH2\Session\Commands\EndSwitchCommand;
-use Yaroslam\SSH2\Session\Commands\EndThenCommand;
 use Yaroslam\SSH2\Session\Commands\Exceptions\WorkflowTypeOrderException;
+use Yaroslam\SSH2\Session\Commands\Rules\WorkflowRules;
+use Yaroslam\SSH2\Session\Commands\Rules\WorkflowValidator;
+use Yaroslam\SSH2\Helpers\ArrayHelper;
 
 /**
- * Класс сессии, которая сохраняет состояние между вызовами и может пользоваться всеми командами
+ * Сессия с сохранением состояния: поддерживает полный DSL (if/else/switch/for/functions).
  */
 class ChainSession extends AbstractSession
 {
-    /**
-     * @var array глобальный контекст выполнения
-     */
+    /** @var array глобальный контекст выполнения */
     private array $chainContext;
 
-    /**
-     * @var resource|false ssh2 ресурс
-     */
+    /** @var resource|false ssh2 shell ресурс */
     private $shell;
 
-    /**
-     * @var array массив, хранящий все записанные в цепочку команды
-     */
+    /** @var array массив, хранящий все записанные в цепочку команды */
     private array $chainCommands;
 
-    /**
-     * @var CommandThen|CommandElse|CommandCase|CommandFor последняя добавленная команда
-     */
-    private CommandThen|CommandElse|CommandCase|CommandFor $lastCommand;
+    /** @var AbstractBlockCommand|CommandFor последний открытый блок */
+    private AbstractBlockCommand|CommandFor $lastCommand;
 
-    /**
-     * @var int текущий уровень глубины в месте добавления команд
-     */
+    /** @var int текущий уровень вложенности */
     private int $deepLevel;
 
-    /**
-     * @var string значение имени текущего оператора deeplevel.operator.operatorCounter
-     */
+    /** @var string ключ текущего оператора в operatorsGraph */
     private string $currOperator;
 
-    /**
-     * @var array<int, CommandThen|CommandElse|CommandCase|CommandFor> массив, хранящий глобальный список операторов, согласно их глубине
-     */
+    /** @var array<string, CommandIf|CommandSwitch> список операторов по ключу */
     public array $operatorsGraph;
 
-    /**
-     * @var array<CommandThen|CommandElse|CommandCase|CommandFor> массив, хранящий список блоков, согласно их глубине
-     */
+    /** @var array<string, AbstractBlockCommand|CommandFor> список блоков по ключу */
     public array $blockGraph;
 
-    /**
-     * @var string глобальное наименование текущего блока
-     */
+    /** @var string ключ текущего блока */
     private string $currBlock;
 
-    /**
-     * @var int глобальный номер текущего case
-     */
     private int $globalCaseCounter;
-
-    /**
-     * @var int глобальный номер текущего for
-     */
     private int $globalForCounter;
-
-    /**
-     * @var int глобальный номер текущего if
-     */
     private int $globalIfCounter;
-
-    /**
-     * @var int глобальный номер текущего then
-     */
     private int $globalThenCounter;
-
-    /**
-     * @var int глобальный номер текущего else
-     */
     private int $globalElseCounter;
-
-    /**
-     * @var int глобальный номер текущего switch
-     */
     private int $globalSwitchCounter;
 
-    /**
-     * @var array стэк глубины обращения к блокам
-     */
+    /** @var array<int, string> стек ключей открытых блоков */
     private array $blockStack;
 
-    /**
-     * @var array глобальный список типов команд, согласно порядку их выполнения
-     */
+    /** @var list<CommandClasses> список типов команд в порядке добавления */
     private array $workFlowTypes;
 
-    /**
-     * @var array массив сохраненных функций
-     */
+    /** @var array массив сохраненных функций */
     private array $functions;
 
+    // ─── Инициализация ────────────────────────────────────────────────────────
+
     /**
-     * Инициализирует сессию
-     * @param  bool  $withFakeStart флаг запуска сессии с или без "нулевого старта". Если равен true, то старт состоится. Если равен false, то нет. По умолчанию равен true
-     * @return $this
+     * Инициализирует сессию.
+     *
+     * @param  bool  $withFakeStart  если true — отправляет фиктивную команду для сброса
+     *                               приветственных сообщений SSH
      */
     public function initChain(bool $withFakeStart = true): ChainSession
     {
         $this->shell = ssh2_shell($this->connector->getSsh2Connect());
-        $withFakeStart ? $this->fakeStart() :
+        if ($withFakeStart) {
+            $this->fakeStart();
+        }
+        $this->resetState();
+
+        return $this;
+    }
+
+    /**
+     * Сбрасывает все поля состояния до начальных значений.
+     */
+    private function resetState(): void
+    {
         $this->deepLevel = 0;
         $this->operatorsGraph = [];
         $this->blockGraph = [];
@@ -136,36 +103,72 @@ class ChainSession extends AbstractSession
         $this->globalSwitchCounter = 0;
         $this->currOperator = '';
         $this->blockStack = [];
-
-        return $this;
     }
 
-    //    fake start для того, что бы первая выполняемая команда не выводилась вместе с сообщениями старта системы
-
     /**
-     * Совершает нулевой старт
+     * Выполняет фиктивную команду для очистки стартовых сообщений SSH.
      *
      * @internal
      */
     private function fakeStart(): void
     {
-        $this->deepLevel = 0;
-        $this->operatorsGraph = [];
-        $this->blockGraph = [];
-        $this->workFlowTypes = [];
-        $this->functions = [];
-        $this->chainContext = [];
-        $this->chainCommands = [];
+        $this->resetState();
         $this->exec('echo start', false)->apply();
     }
 
     /**
-     * Исполняет exec команду согласно переданным параметрам.
+     * Сбрасывает сессию до начального состояния.
+     */
+    public function resetSession(): void
+    {
+        $this->shell = null;
+        $this->resetState();
+    }
+
+    // ─── Вспомогательные методы управления состоянием ────────────────────────
+
+    /**
+     * Регистрирует блок в стеке и графе блоков, увеличивает уровень вложенности.
+     */
+    private function registerBlock(AbstractBlockCommand $command, string $blockKey): void
+    {
+        $this->lastCommand = $command;
+        $this->currBlock = $blockKey;
+        $this->blockStack[] = $blockKey;
+        $this->blockGraph[$blockKey] = $command;
+        $this->deepLevel += 1;
+        $this->workFlowTypes[] = $command->getCommandType();
+    }
+
+    /**
+     * Закрывает текущий блок: уменьшает уровень вложенности, снимает со стека.
+     * Возвращает ключ закрытого блока.
+     */
+    private function closeBlock(): string
+    {
+        $this->deepLevel -= 1;
+        $lastBlock = array_pop($this->blockStack);
+        $this->currBlock = $this->blockStack === [] ? '' : $this->blockStack[array_key_last($this->blockStack)];
+
+        return $lastBlock;
+    }
+
+    /**
+     * Возвращает currOperator к предыдущему оператору в operatorsGraph.
+     */
+    private function navigateToPrevOperator(): void
+    {
+        $prev = ArrayHelper::getPrevKey($this->operatorsGraph, $this->currOperator);
+        $this->currOperator = $prev ?: $this->currOperator;
+    }
+
+    // ─── DSL команды ──────────────────────────────────────────────────────────
+
+    /**
+     * Добавляет exec команду в цепочку.
      *
-     * @param  string  $cmdCommand текс команды
-     * @param  bool  $needProof  флаг проверки значения статус код по умолчанию равен true, если равен true - проверка проводится, если false - нет.
-     * @param  int  $timeout время задержки перед выполнением
-     * @return $this
+     * @param  bool  $needProof  проверять exit code
+     * @param  int   $timeout    задержка перед выполнением (сек)
      */
     public function exec(string $cmdCommand, bool $needProof = true, int $timeout = 4): ChainSession
     {
@@ -181,11 +184,9 @@ class ChainSession extends AbstractSession
     }
 
     /**
-     * Выполняет if команду согласно переданным параметрам
+     * Добавляет оператор if в цепочку.
      *
-     * @param  string  $cmdCommand текс команды
-     * @param  string  $ifStatement строка, вхождение которой будет проверяться на вхождение в результате исполнения команды
-     * @return $this
+     * @param  string  $ifStatement  regex-паттерн для проверки вывода команды
      */
     public function if(string $cmdCommand, string $ifStatement): ChainSession
     {
@@ -204,103 +205,65 @@ class ChainSession extends AbstractSession
         return $this;
     }
 
-    /**
-     * Окончание if команды
-     *
-     * @return $this
-     */
     public function endIf(): ChainSession
     {
         $this->deepLevel -= 1;
-        $this->currOperator = ! getPrevArrayKey($this->operatorsGraph, $this->currOperator) ?
-            $this->currOperator : getPrevArrayKey($this->operatorsGraph, $this->currOperator);
-        $this->workFlowTypes[] = EndIfCommand::getCommandType();
+        $this->navigateToPrevOperator();
+        $this->workFlowTypes[] = CommandClasses::None;
 
         return $this;
-
     }
 
-    /**
-     * Выполняет then команду
-     *
-     * @return $this
-     */
     public function then(): ChainSession
     {
-        $this->lastCommand = new CommandThen();
         $this->globalThenCounter += 1;
-        $this->currBlock = $this->deepLevel.'.then.'.$this->globalThenCounter;
-        $this->blockStack[] = $this->currBlock;
-        $this->blockGraph[$this->currBlock] = $this->lastCommand;
-        $this->deepLevel += 1;
-        $this->workFlowTypes[] = $this->lastCommand->getCommandType();
+        $this->registerBlock(
+            new CommandThen(),
+            $this->deepLevel.'.then.'.$this->globalThenCounter
+        );
 
         return $this;
-
     }
 
-    /**
-     * Окончание then команды
-     *
-     * @return $this
-     */
     public function endThen(): ChainSession
     {
-        $this->deepLevel -= 1;
-        $lastBlock = array_pop($this->blockStack);
-        $this->operatorsGraph[$this->currOperator]
-            ->addToBody($this->blockGraph[$lastBlock], 'then');
-        $this->currBlock = count($this->blockStack) == 0 ? '' : $this->blockStack[array_key_last($this->blockStack)];
-        $this->workFlowTypes[] = EndThenCommand::getCommandType();
+        $lastBlock = $this->closeBlock();
+        /** @var CommandIf $operator */
+        $operator = $this->operatorsGraph[$this->currOperator];
+        $operator->addBranch($this->blockGraph[$lastBlock], 'then');
+        $this->workFlowTypes[] = CommandClasses::None;
 
         return $this;
-
     }
 
-    /**
-     * Выполняет else команду
-     *
-     * @return $this
-     */
     public function else(): ChainSession
     {
-        $this->lastCommand = new CommandElse();
         $this->globalElseCounter += 1;
-        $this->currBlock = $this->deepLevel.'.else.'.$this->globalElseCounter;
-        $this->blockGraph[$this->currBlock] = $this->lastCommand;
-        $this->blockStack[] = $this->currBlock;
-
-        $this->deepLevel += 1;
-        $this->workFlowTypes[] = $this->lastCommand->getCommandType();
+        $this->registerBlock(
+            new CommandElse(),
+            $this->deepLevel.'.else.'.$this->globalElseCounter
+        );
 
         return $this;
-
     }
 
-    /**
-     * Окончание else команды
-     *
-     * @return $this
-     */
     public function endElse(): ChainSession
     {
-        $this->deepLevel -= 1;
-        $lastBlock = array_pop($this->blockStack);
-        $this->operatorsGraph[$this->currOperator]->addToBody($this->blockGraph[$lastBlock], 'else');
-        $this->currBlock = count($this->blockStack) == 0 ? '' : $this->blockStack[array_key_last($this->blockStack)];
-        $this->workFlowTypes[] = EndElseCommand::getCommandType();
+        $lastBlock = $this->closeBlock();
+        /** @var CommandIf $operator */
+        $operator = $this->operatorsGraph[$this->currOperator];
+        $operator->addBranch($this->blockGraph[$lastBlock], 'else');
+        $this->workFlowTypes[] = CommandClasses::None;
 
         return $this;
-
     }
 
     /**
-     * Выполняет for команду
+     * Добавляет оператор for в цепочку.
      *
-     * @param  int  $start старт счетчика
-     * @param  int  $stop окончание счетчика
-     * @param  int  $step шаг счетчик, по умолчанию равен 1
-     * @return $this
+     * @param  int  $start  начальное значение счётчика
+     * @param  int  $stop   конечное значение счётчика (не включается)
+     * @param  int  $step   шаг
      */
     public function for(int $start, int $stop, int $step = 1): ChainSession
     {
@@ -321,28 +284,19 @@ class ChainSession extends AbstractSession
         return $this;
     }
 
-    /**
-     * окончание for команды
-     *
-     * @return $this
-     */
     public function endFor(): ChainSession
     {
-        $this->deepLevel -= 1;
-        array_pop($this->blockStack);
-        $this->currBlock = count($this->blockStack) == 0 ? '' : $this->blockStack[array_key_last($this->blockStack)];
-        $this->workFlowTypes[] = EndForCommand::getCommandType();
+        $this->closeBlock();
+        $this->workFlowTypes[] = CommandClasses::None;
 
         return $this;
     }
 
     /**
-     * Выполняет switch команду
+     * Добавляет оператор switch в цепочку.
      *
-     * @param  string  $cmdCommand текст выполняемой команды
-     * @param  bool  $breakable будет ли выход после первого совпадения в case или нет
-     * @param  int  $timeout задержка перед выполнением
-     * @return $this
+     * @param  bool  $breakable  остановить проверку после первого совпадения case
+     * @param  int   $timeout    задержка перед выполнением (сек)
      */
     public function switch(string $cmdCommand, bool $breakable = true, int $timeout = 4): ChainSession
     {
@@ -361,66 +315,107 @@ class ChainSession extends AbstractSession
         return $this;
     }
 
-    /**
-     * Окончание switch команды
-     *
-     * @return $this
-     */
     public function endSwitch(): ChainSession
     {
         $this->deepLevel -= 1;
-        $this->currOperator = ! getPrevArrayKey($this->operatorsGraph, $this->currOperator) ?
-            $this->currOperator : getPrevArrayKey($this->operatorsGraph, $this->currOperator);
-        $this->workFlowTypes[] = EndSwitchCommand::getCommandType();
+        $this->navigateToPrevOperator();
+        $this->workFlowTypes[] = CommandClasses::None;
 
         return $this;
     }
 
     /**
-     * Выполняет case команду
+     * Добавляет блок case в цепочку.
      *
-     * @param  string  $caseStatement утверждение с которым будет сравниваться результат выполнения switch
-     * @return $this
+     * @param  string  $caseStatement  regex-паттерн для сравнения с выводом switch
      */
     public function case(string $caseStatement): ChainSession
     {
-        $this->lastCommand = new CommandCase($caseStatement);
         $this->globalCaseCounter += 1;
-        $this->currBlock = $this->deepLevel.'.case'.$this->globalCaseCounter;
-        $this->blockGraph[$this->currBlock] = $this->lastCommand;
-        $this->blockStack[] = $this->currBlock;
-        $this->deepLevel += 1;
-        $this->workFlowTypes[] = $this->lastCommand->getCommandType();
+        $this->registerBlock(
+            new CommandCase($caseStatement),
+            $this->deepLevel.'.case.'.$this->globalCaseCounter
+        );
 
         return $this;
     }
 
-    /**
-     * окончание case команды
-     *
-     * @return $this
-     */
-    public function endCase()
+    public function endCase(): ChainSession
     {
-        $this->deepLevel -= 1;
-        $lastBlock = array_pop($this->blockStack);
-        $this->currBlock = count($this->blockStack) == 0 ? '' : $this->blockStack[array_key_last($this->blockStack)];
+        $lastBlock = $this->closeBlock();
         $this->operatorsGraph[$this->currOperator]->addToBody($this->blockGraph[$lastBlock]);
-        $this->workFlowTypes[] = EndCaseCommand::getCommandType();
+        $this->workFlowTypes[] = CommandClasses::None;
+
+        return $this;
+    }
+
+    // ─── Функции ──────────────────────────────────────────────────────────────
+
+    /**
+     * Объявляет начало именованной функции.
+     */
+    public function declareFunction(string $name): ChainSession
+    {
+        $this->functions[$name] = [];
 
         return $this;
     }
 
     /**
-     * Возвращает контекст выполнения сессии
+     * Фиксирует текущую цепочку как тело функции.
+     */
+    public function endFunction(string $name): void
+    {
+        $this->functions[$name] = [
+            'chain' => $this->chainCommands,
+            'workflow' => $this->workFlowTypes,
+        ];
+    }
+
+    /**
+     * Выполняет ранее объявленную функцию.
      *
-     * @param  array  $con При обращении параметр не указывается
-     * @param  array  $output При обращении параметр не указывается
-     * @return array|array[]
+     * @throws WorkflowTypeOrderException
+     */
+    public function useFunction(string $name): ChainSession
+    {
+        if ($this->checkWorkFlow($this->functions[$name]['workflow'])) {
+            foreach ($this->functions[$name]['chain'] as $command) {
+                $command->execution($this->shell);
+            }
+        }
+
+        return $this;
+    }
+
+    // ─── Выполнение и контекст ────────────────────────────────────────────────
+
+    /**
+     * Применяет всю цепочку команд.
+     *
+     * @throws WorkflowTypeOrderException
+     */
+    public function apply(): ChainSession
+    {
+        if ($this->checkWorkFlow($this->workFlowTypes)) {
+            foreach ($this->chainCommands as $command) {
+                $this->chainContext[] = $command->execution($this->shell);
+            }
+        }
+
+        return $this;
+    }
+
+    /**
+     * Возвращает плоский контекст выполнения всех exec команд.
+     *
+     * @param  array  $con     внутренний параметр рекурсии, не указывать при вызове
+     * @param  array  $output  внутренний параметр рекурсии, не указывать при вызове
+     * @return array{command: list<string>, exit_code: list<string>, output: list<string>}
      */
     public function getExecContext(array $con = [], array $output = ['command' => [], 'exit_code' => [], 'output' => []]): array
     {
-        if ($con == []) {
+        if ($con === []) {
             $con = $this->chainContext;
         }
         foreach ($con as $context) {
@@ -439,113 +434,13 @@ class ChainSession extends AbstractSession
     }
 
     /**
-     * Сбрасывает сессию до начального состояния
-     *
-     * @return void
-     */
-    public function resetSession(): void
-    {
-        $this->shell = null;
-        $this->deepLevel = 0;
-        $this->operatorsGraph = [];
-        $this->blockGraph = [];
-        $this->workFlowTypes = [];
-        $this->functions = [];
-        $this->chainContext = [];
-        $this->chainCommands = [];
-        $this->globalCaseCounter = 0;
-        $this->globalForCounter = 0;
-        $this->globalIfCounter = 0;
-        $this->globalThenCounter = 0;
-        $this->globalElseCounter = 0;
-        $this->globalSwitchCounter = 0;
-        $this->currOperator = '';
-        $this->blockStack = [];
-    }
-
-    /**
-     * Проверяет workflow на следование правилам построения потока выполнения
+     * Валидирует порядок команд в workflow согласно правилам.
      *
      * @internal
-     *
-     * @param  array  $workflow текущий поток исполнения
-     *
-     * @throws WorkflowTypeOrderException
      * @throws WorkflowTypeOrderException
      */
     private function checkWorkFlow(array $workflow): bool
     {
-        $rules = require __DIR__.'/Commands/Rules/Rules.php';
-        for ($i = 0; $i < count($workflow) - 1; $i++) {
-            if (! in_array($workflow[$i + 1], $rules[$workflow[$i]->name])) {
-                throw new WorkflowTypeOrderException([
-                    'prev' => $workflow[$i],
-                    'next' => $workflow[$i + 1]]);
-            }
-        }
-
-        return true;
-    }
-
-    /**
-     * Определяет старт функции
-     *
-     * @param  string  $name наименование функции
-     * @return $this
-     */
-    public function declareFunction(string $name): ChainSession
-    {
-        $this->functions[$name] = [];
-
-        return $this;
-    }
-
-    /**
-     * Определяет конец функции
-     *
-     * @param  string  $name наименование функции
-     */
-    public function endFunction(string $name): void
-    {
-        $this->functions[$name] = ['chain' => $this->chainCommands,
-            'workflow' => $this->workFlowTypes,
-        ];
-    }
-
-    /**
-     * Использует функцию с переданным именем
-     *
-     * @param  string  $name имя используемой функции
-     * @return $this
-     *
-     * @throws WorkflowTypeOrderException
-     */
-    public function useFunction(string $name): ChainSession
-    {
-        if ($this->checkWorkFlow($this->functions[$name]['workflow'])) {
-            foreach ($this->functions[$name]['chain'] as $command) {
-                $command->execution($this->shell);
-            }
-        }
-
-        return $this;
-    }
-
-    /**
-     * Применяет всю цепочку команд в рамках сессии
-     *
-     * @return $this
-     *
-     * @throws WorkflowTypeOrderException
-     */
-    public function apply(): ChainSession
-    {
-        if ($this->checkWorkFlow($this->workFlowTypes)) {
-            foreach ($this->chainCommands as $command) {
-                $this->chainContext[] = $command->execution($this->shell);
-            }
-        }
-
-        return $this;
+        return (new WorkflowValidator(new WorkflowRules()))->validate($workflow);
     }
 }

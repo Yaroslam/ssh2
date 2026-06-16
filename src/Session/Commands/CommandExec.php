@@ -2,6 +2,7 @@
 
 namespace Yaroslam\SSH2\Session\Commands;
 
+use Yaroslam\SSH2\Logging\SessionLogger;
 use Yaroslam\SSH2\Session\Commands\Exceptions\ExitCodeException;
 use Yaroslam\SSH2\Session\Commands\Exceptions\ExitCodeNotFoundException;
 
@@ -48,8 +49,9 @@ class CommandExec extends CommandBase
      * @throws ExitCodeException
      * @throws ExitCodeNotFoundException
      */
-    public function execution($shell): array
+    public function execution($shell, ?SessionLogger $logger = null): array
     {
+        $logger?->beginCommand('exec', $this->commandText);
         $outArr = [];
         fwrite($shell, $this->commandText.';echo -e "\n$?"'.PHP_EOL);
         sleep($this->timeout);
@@ -59,15 +61,21 @@ class CommandExec extends CommandBase
         }
         if ($this->needProof) {
             if (! preg_match("#^(.*)\n(0|-?[1-9][0-9]*).*\n#s", $outLine, $matches)) {
+                $logger?->error('Не удалось определить код выхода команды', ['command' => $this->commandText]);
+                $logger?->endCommand();
                 throw new ExitCodeNotFoundException($this->commandText);
             } elseif ($matches[2] === '0') {
                 $outArr['command'] = $this->commandText;
                 $outArr['exit_code'] = $matches[2];
                 $outArr['output'] = str_replace($this->commandText.';echo -e "\n$?"'.PHP_EOL, '', $matches[1]);
+                $logger?->debug('Команда выполнена успешно (exit_code=0)', ['command' => $this->commandText]);
             } else {
+                $logger?->error('Команда завершилась с ненулевым кодом', ['command' => $this->commandText, 'exit_code' => $matches[2]]);
+                $logger?->endCommand();
                 throw new ExitCodeException($matches[2], $this->commandText);
             }
         }
+        $logger?->endCommand();
 
         return $outArr;
     }

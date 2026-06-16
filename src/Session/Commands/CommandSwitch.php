@@ -2,6 +2,7 @@
 
 namespace Yaroslam\SSH2\Session\Commands;
 
+use Yaroslam\SSH2\Logging\SessionLogger;
 use Yaroslam\SSH2\Session\Commands\Traits\HasBody;
 use Yaroslam\SSH2\Session\Commands\Traits\HasContext;
 
@@ -52,21 +53,26 @@ class CommandSwitch extends CommandBase
      * @throws Exceptions\ExitCodeException
      * @throws Exceptions\ExitCodeNotFoundException
      */
-    public function execution($shell): array
+    public function execution($shell, ?SessionLogger $logger = null): array
     {
+        $logger?->beginCommand('switch', $this->commandText);
         $exec = new CommandExec($this->commandText, timeout: $this->timeout);
-        $outLine = $exec->execution($shell)['output'];
+        $outLine = $exec->execution($shell, $logger)['output'];
         $this->addToContext($outLine);
         foreach ($this->body as $case) {
             /* @var $case CommandCase */
             $caseStatement = $case->getStatement();
             if (preg_match("/$caseStatement/", $outLine)) {
-                $this->addToContext($case->execution($shell));
+                $logger?->debug('Совпадение case', ['statement' => $caseStatement]);
+                $this->addToContext($case->execution($shell, $logger));
                 if ($this->breakable) {
+                    $logger?->endCommand();
+
                     return $this->getContext();
                 }
             }
         }
+        $logger?->endCommand();
 
         return $this->getContext();
     }

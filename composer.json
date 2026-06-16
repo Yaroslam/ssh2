@@ -17,7 +17,8 @@
     },
     "require": {
         "ext-ssh2": "*",
-        "php": "^8.1"
+        "php": "^8.1",
+        "monolog/monolog": "^3.0"
     },
     "minimum-stability": "stable",
     "prefer-stable": true

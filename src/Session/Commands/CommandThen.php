@@ -2,6 +2,7 @@
 
 namespace Yaroslam\SSH2\Session\Commands;
 
+use Yaroslam\SSH2\Logging\SessionLogger;
 use Yaroslam\SSH2\Session\Commands\Traits\HasBody;
 use Yaroslam\SSH2\Session\Commands\Traits\HasContext;
 
@@ -25,11 +26,13 @@ class CommandThen extends CommandBase
      *
      * @return array
      */
-    public function execution($shell)
+    public function execution($shell, ?SessionLogger $logger = null)
     {
+        $logger?->beginCommand('then');
         foreach ($this->body as $command) {
-            $this->addToContext($command->execution($shell));
+            $this->addToContext($command->execution($shell, $logger));
         }
+        $logger?->endCommand();
 
         return $this->getContext();
     }

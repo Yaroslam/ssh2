@@ -2,6 +2,7 @@
 
 namespace Yaroslam\SSH2\Session\Commands;
 
+use Yaroslam\SSH2\Logging\SessionLogger;
 use Yaroslam\SSH2\Session\Commands\Traits\HasBody;
 use Yaroslam\SSH2\Session\Commands\Traits\HasContext;
 
@@ -61,18 +62,22 @@ class CommandIf extends CommandBase
      * @throws Exceptions\ExitCodeException
      * @throws Exceptions\ExitCodeNotFoundException
      */
-    public function execution($shell): array
+    public function execution($shell, ?SessionLogger $logger = null): array
     {
+        $logger?->beginCommand('if', $this->commandText.' ~ '.$this->ifStatment);
         $exec = new CommandExec($this->commandText, timeout: $this->timeout);
-        $outLine = $exec->execution($shell)['output'];
+        $outLine = $exec->execution($shell, $logger)['output'];
         $this->addToContext($outLine);
         if (preg_match("/$this->ifStatment/", $outLine)) {
             $this->ifResult = true;
-            $this->addToContext($this->body['then']->execution($shell));
+            $logger?->debug('Условие if выполнено, переход в ветку then');
+            $this->addToContext($this->body['then']->execution($shell, $logger));
         } else {
             $this->ifResult = false;
-            $this->addToContext($this->body['else']->execution($shell));
+            $logger?->debug('Условие if не выполнено, переход в ветку else');
+            $this->addToContext($this->body['else']->execution($shell, $logger));
         }
+        $logger?->endCommand();
 
         return $this->getContext();
     }

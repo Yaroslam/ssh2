@@ -2,6 +2,8 @@
 
 namespace Yaroslam\SSH2\Session\Commands;
 
+use Yaroslam\SSH2\Logging\SessionLogger;
+
 /**
  * Базовый класс для всех команд
  */
@@ -45,8 +47,9 @@ abstract class CommandBase
      * @api
      *
      * @param  resource  $shell ресурс консоли, в котрой будут выполнены команды
+     * @param  SessionLogger|null  $logger логгер сессии для записи дерева вызовов команд в расширенный лог
      */
-    abstract public function execution($shell);
+    abstract public function execution($shell, ?SessionLogger $logger = null);
 }
 // типы команд: single->exec, block->then,else,while,case operator->if,switch,for Non->заглушка
 // блоки хранят массив других команд, операторы управляют поведением workflow
